@@ -2,7 +2,7 @@ use crate::gamepad::{Action, Input};
 use crate::hyprland::Monitor;
 use async_channel::{Receiver, Sender};
 use gpui_kit::{
-    AsyncApp, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Window,
+    AsyncApp, Bounds, Context, DisplayId, FocusHandle, FontWeight, KeyDownEvent, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     assets::{IconName, icon_assets},
     div,
@@ -29,24 +29,11 @@ struct Selector {
     answer: Sender<String>,
 }
 
-pub async fn choose(
-    cx: &mut AsyncApp,
-    monitors: Vec<Monitor>,
-    pad: usize,
-    inputs: Receiver<Input>,
-) -> io::Result<Option<String>> {
-    let selected = monitors.iter().position(|m| m.focused).unwrap_or(0);
-    let focused = &monitors[selected];
-    let origin = point(px(focused.x as f32), px(focused.y as f32));
-    let display = cx.update(|cx| {
-        cx.displays()
-            .into_iter()
-            .find(|d| d.bounds().origin == origin)
-    });
-    let visible = monitors.len().min(4);
+fn overlay_options(display: DisplayId, visible: usize, focused: bool) -> WindowOptions {
     let height = HEADER + (ROW + GAP) * visible as f32 - GAP + FOOTER + 2. * MARGIN;
-    let options = WindowOptions {
-        display_id: display.map(|d| d.id()),
+    WindowOptions {
+        display_id: Some(display),
+        focus: focused,
         titlebar: None,
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.), px(0.)),
@@ -59,49 +46,86 @@ pub async fn choose(
             // No anchors centers the surface. Ignore panels without reserving desktop space.
             anchor: Anchor::empty(),
             exclusive_zone: Some(px(-1.)),
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            keyboard_interactivity: if focused {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::None
+            },
             ..Default::default()
         }),
         ..Default::default()
-    };
+    }
+}
 
+pub async fn choose(
+    cx: &mut AsyncApp,
+    monitors: Vec<Monitor>,
+    pad: usize,
+    inputs: Receiver<Input>,
+) -> io::Result<Option<String>> {
+    let selected = monitors.iter().position(|m| m.focused).unwrap_or(0);
+    let focused = &monitors[selected];
+    let origin = point(px(focused.x as f32), px(focused.y as f32));
+    let mut displays = cx.update(|cx| cx.displays());
+    // Give just one layer keyboard focus, preferring the current Hyprland output.
+    displays.sort_by_key(|display| display.bounds().origin != origin);
+
+    // All surfaces render the same GPUI entity, so one input updates every display.
+    let visible = monitors.len().min(4);
     let (answer, result) = async_channel::bounded(1);
-    let handle = cx
-        .open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                Selector {
-                    monitors,
-                    selected,
-                    visible,
-                    focus,
-                    answer,
+    let selector = cx.new(|cx| Selector {
+        monitors,
+        selected,
+        visible,
+        focus: cx.focus_handle(),
+        answer,
+    });
+    let mut handles = Vec::new();
+    for display in displays {
+        let focused = handles.is_empty();
+        let options = overlay_options(display.id(), visible, focused);
+        let view = selector.clone();
+        let layer = cx
+            .open_window(options, move |window, cx| {
+                if focused {
+                    let focus = view.read(cx).focus.clone();
+                    window.focus(&focus, cx);
                 }
+                view
             })
-        })
-        .await
-        .map_err(io::Error::other)?;
+            .await;
+        match layer {
+            Ok(handle) => handles.push(handle),
+            Err(err) => eprintln!("Failed to open selector on {:?}: {err}", display.id()),
+        }
+    }
+    if handles.is_empty() {
+        return Err(io::Error::other("No display could show the selector"));
+    }
 
-    // Only the pad that opened the selector controls it. Closing the layer drops its sender.
+    // Let the last surface release the sender if the compositor closes the layers.
+    let view = selector.downgrade();
+    drop(selector);
     let _controls = cx.spawn(async move |cx| {
         while let Ok((id, action)) = inputs.recv().await {
             if id == pad
-                && handle
-                    .update(cx, |view, window, cx| {
-                        view.act(action, window, cx);
-                    })
+                && view
+                    .update(cx, |selector, cx| selector.act(action, cx))
                     .is_err()
             {
                 break;
             }
         }
     });
-    Ok(result.recv().await.ok())
+    let choice = result.recv().await.ok();
+    for handle in handles {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+    Ok(choice)
 }
 
 impl Selector {
-    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    fn act(&mut self, action: Action, cx: &mut Context<Self>) {
         let count = self.monitors.len();
         match action {
             Action::Previous => self.selected = (self.selected + count - 1) % count,
@@ -110,18 +134,17 @@ impl Selector {
                 let _ = self
                     .answer
                     .try_send(self.monitors[self.selected].name.clone());
-                window.remove_window();
                 return;
             }
             Action::Cancel | Action::Shortcut => {
-                window.remove_window();
+                self.answer.close();
                 return;
             }
         }
         cx.notify();
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let action = match event.keystroke.key.as_str() {
             "up" | "left" => Action::Previous,
             "down" | "right" => Action::Next,
@@ -129,7 +152,7 @@ impl Selector {
             "escape" => Action::Cancel,
             _ => return,
         };
-        self.act(action, window, cx);
+        self.act(action, cx);
     }
 
     fn row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -157,9 +180,9 @@ impl Selector {
                 rgb(0x222b37)
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = index;
-                this.act(Action::Confirm, window, cx);
+                this.act(Action::Confirm, cx);
             }))
             .child(
                 svg()
