@@ -12,10 +12,13 @@ const SHORTCUT: [Button; 4] = [
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Action {
     Shortcut,
-    Previous,
-    Next,
+    Left,
+    Right,
+    Up,
+    Down,
     Confirm,
     Cancel,
+    Disconnect,
 }
 
 #[derive(Default)]
@@ -30,8 +33,10 @@ impl Controls {
             return Some(Action::Shortcut);
         }
         match button {
-            Button::DPadLeft | Button::DPadUp => Some(Action::Previous),
-            Button::DPadRight | Button::DPadDown => Some(Action::Next),
+            Button::DPadLeft => Some(Action::Left),
+            Button::DPadRight => Some(Action::Right),
+            Button::DPadUp => Some(Action::Up),
+            Button::DPadDown => Some(Action::Down),
             Button::South => Some(Action::Confirm),
             Button::East => Some(Action::Cancel),
             _ => None,
@@ -40,17 +45,19 @@ impl Controls {
 
     fn stick(&mut self, id: usize, x: f32, y: f32) -> Option<Action> {
         // Require a return to center between steps, including diagonal movements.
-        let direction = if x.abs() > y.abs() { x } else { -y };
-        if direction.abs() < 0.35 {
+        let magnitude = x.abs().max(y.abs());
+        if magnitude < 0.35 {
             self.stick.remove(&id);
         }
-        if direction.abs() < 0.65 || !self.stick.insert(id) {
+        if magnitude < 0.65 || !self.stick.insert(id) {
             return None;
         }
-        Some(if direction < 0.0 {
-            Action::Previous
+        Some(if x.abs() > y.abs() {
+            if x < 0.0 { Action::Left } else { Action::Right }
+        } else if y > 0.0 {
+            Action::Up
         } else {
-            Action::Next
+            Action::Down
         })
     }
 }
@@ -76,7 +83,7 @@ pub fn listen(sender: Sender<Input>) -> Result<(), Box<dyn std::error::Error>> {
             EventType::Disconnected => {
                 controls.shortcut.remove(&id);
                 controls.stick.remove(&id);
-                Some(Action::Cancel)
+                Some(Action::Disconnect)
             }
             EventType::ButtonReleased(button, _) if SHORTCUT.contains(&button) => {
                 controls.shortcut.remove(&id);
@@ -105,10 +112,10 @@ mod tests {
     #[test]
     fn stick_moves_once_per_deflection_and_per_controller() {
         let mut controls = Controls::default();
-        assert_eq!(controls.stick(1, 0.0, 0.9), Some(Action::Previous));
+        assert_eq!(controls.stick(1, 0.0, 0.9), Some(Action::Up));
         assert_eq!(controls.stick(1, 0.8, 0.7), None);
-        assert_eq!(controls.stick(2, 0.8, 0.1), Some(Action::Next));
+        assert_eq!(controls.stick(2, 0.8, 0.1), Some(Action::Right));
         assert_eq!(controls.stick(1, 0.2, 0.0), None);
-        assert_eq!(controls.stick(1, 0.0, -0.9), Some(Action::Next));
+        assert_eq!(controls.stick(1, 0.0, -0.9), Some(Action::Down));
     }
 }

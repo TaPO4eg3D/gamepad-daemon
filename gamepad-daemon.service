@@ -1,5 +1,5 @@
 [Unit]
-Description=Gamepad shortcuts for Steam in Gamescope
+Description=Gamepad quick menu for Hyprland
 PartOf=hyprland-session.target
 After=graphical-session.target
 
@@ -11,4 +11,3 @@ RestartSec=3s
 
 [Install]
 WantedBy=hyprland-session.target
-al/bin/gamepad-dae

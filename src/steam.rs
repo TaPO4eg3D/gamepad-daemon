@@ -123,14 +123,18 @@ fn stop_steam(uid: &str, session: Option<&OsStr>) -> io::Result<()> {
     ))
 }
 
-pub fn close_big_picture() -> io::Result<bool> {
+pub fn big_picture_running() -> io::Result<bool> {
+    let uid = fs::metadata("/proc/self")?.uid().to_string();
+    Ok(find_big_picture_session(&uid)?.is_some())
+}
+
+pub fn close_big_picture() -> io::Result<()> {
     let uid = fs::metadata("/proc/self")?.uid().to_string();
     if let Some(session) = find_big_picture_session(&uid)? {
         println!("Closing Steam Big Picture in Gamescope");
         stop_steam(&uid, Some(&session))?;
-        return Ok(true);
     }
-    Ok(false)
+    Ok(())
 }
 
 pub fn launch_on(name: &str) -> io::Result<()> {
@@ -140,6 +144,9 @@ pub fn launch_on(name: &str) -> io::Result<()> {
         .find(|monitor| monitor.name == name)
         .ok_or_else(|| io::Error::other(format!("{name} is no longer available")))?;
     let uid = fs::metadata("/proc/self")?.uid().to_string();
+    if find_big_picture_session(&uid)?.is_some() {
+        return Err(io::Error::other("SteamUI is already running"));
+    }
     println!("Starting Steam Big Picture on {name}");
     stop_steam(&uid, None)?;
     monitor.launch()
