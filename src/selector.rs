@@ -60,9 +60,12 @@ fn overlay_options(display: DisplayId, focused: bool) -> WindowOptions {
 pub async fn choose(
     cx: &mut AsyncApp,
     menu: Menu,
-    pad: usize,
+    shortcut: Input,
     inputs: Receiver<Input>,
 ) -> io::Result<Option<Request>> {
+    let pad = shortcut.pad;
+    // One grab covers every overlay and submenu. Drop it before running the action.
+    let _grab = shortcut.grab();
     let origin = point(px(menu.origin.0 as f32), px(menu.origin.1 as f32));
     let mut displays = cx.update(|cx| cx.displays());
     // Give just one layer keyboard focus, preferring the current Hyprland output.
@@ -102,10 +105,10 @@ pub async fn choose(
     let view = selector.downgrade();
     drop(selector);
     let _controls = cx.spawn(async move |cx| {
-        while let Ok((id, action)) = inputs.recv().await {
-            if id == pad
+        while let Ok(input) = inputs.recv().await {
+            if input.pad == pad
                 && view
-                    .update(cx, |selector, cx| selector.act(action, cx))
+                    .update(cx, |selector, cx| selector.act(input.action, cx))
                     .is_err()
             {
                 break;

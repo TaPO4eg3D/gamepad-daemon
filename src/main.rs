@@ -10,9 +10,13 @@ use gamepad::{Action, Input};
 use gpui_kit::{AppContext, AsyncApp, QuitMode};
 use std::{io, process::Command, thread};
 
-async fn quick_menu(cx: &mut AsyncApp, pad: usize, inputs: &Receiver<Input>) -> io::Result<()> {
+async fn quick_menu(
+    cx: &mut AsyncApp,
+    shortcut: Input,
+    inputs: &Receiver<Input>,
+) -> io::Result<()> {
     let menu = cx.background_spawn(async { menu::Menu::load() }).await;
-    if let Some(request) = selector::choose(cx, menu, pad, inputs.clone()).await? {
+    if let Some(request) = selector::choose(cx, menu, shortcut, inputs.clone()).await? {
         cx.background_spawn(async move { request.run() }).await?;
     }
     Ok(())
@@ -32,11 +36,11 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.spawn(async move |cx| {
-                while let Ok((pad, action)) = inputs.recv().await {
-                    if action != Action::Shortcut {
+                while let Ok(input) = inputs.recv().await {
+                    if input.action != Action::Shortcut {
                         continue;
                     }
-                    if let Err(err) = quick_menu(cx, pad, &inputs).await {
+                    if let Err(err) = quick_menu(cx, input, &inputs).await {
                         eprintln!("Quick menu: {err}");
                         cx.background_spawn(async move {
                             let _ = Command::new("notify-send")

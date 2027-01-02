@@ -1808,6 +1808,7 @@ dependencies = [
  "async-channel",
  "gilrs",
  "gpui-kit",
+ "nix",
  "serde",
  "serde_json",
 ]

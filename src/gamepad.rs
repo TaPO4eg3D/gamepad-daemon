@@ -1,6 +1,10 @@
+mod grab;
+
 use async_channel::Sender;
-use gilrs::{Axis, Button, Event, EventType, Gilrs};
+use gilrs::{Axis, Button, Event, EventType, Gilrs, LinuxGamepadExt};
 use std::collections::HashSet;
+use std::io;
+use std::os::fd::OwnedFd;
 
 const SHORTCUT: [Button; 4] = [
     Button::LeftTrigger,
@@ -28,10 +32,16 @@ struct Controls {
 }
 
 impl Controls {
-    fn button(&mut self, id: usize, button: Button, held: bool) -> Option<Action> {
-        if held && self.shortcut.insert(id) {
-            return Some(Action::Shortcut);
+    fn shortcut(&mut self, id: usize, held: usize) -> Option<Action> {
+        // Other clients saw the presses. Let them see every release before
+        // taking exclusive access so the chord doesn't stay held in a game.
+        if held == SHORTCUT.len() {
+            self.shortcut.insert(id);
         }
+        (held == 0 && self.shortcut.remove(&id)).then_some(Action::Shortcut)
+    }
+
+    fn button(button: Button) -> Option<Action> {
         match button {
             Button::DPadLeft => Some(Action::Left),
             Button::DPadRight => Some(Action::Right),
@@ -62,7 +72,20 @@ impl Controls {
     }
 }
 
-pub type Input = (usize, Action);
+pub struct Input {
+    pub pad: usize,
+    pub action: Action,
+    reader: Option<io::Result<OwnedFd>>,
+}
+
+impl Input {
+    pub fn grab(self) -> Option<grab::Grab> {
+        self.reader?
+            .and_then(grab::Grab::acquire)
+            .inspect_err(|err| eprintln!("Cannot grab gamepad {}: {err}", self.pad))
+            .ok()
+    }
+}
 
 pub fn listen(sender: Sender<Input>) -> Result<(), Box<dyn std::error::Error>> {
     let mut gilrs = Gilrs::new()?;
@@ -85,22 +108,30 @@ pub fn listen(sender: Sender<Input>) -> Result<(), Box<dyn std::error::Error>> {
                 controls.stick.remove(&id);
                 Some(Action::Disconnect)
             }
-            EventType::ButtonReleased(button, _) if SHORTCUT.contains(&button) => {
-                controls.shortcut.remove(&id);
-                None
+            EventType::ButtonPressed(button, _) | EventType::ButtonReleased(button, _)
+                if SHORTCUT.contains(&button) =>
+            {
+                let held = SHORTCUT.iter().filter(|&&b| pad.is_pressed(b)).count();
+                controls.shortcut(id, held)
             }
-            EventType::ButtonPressed(button, _) => {
-                controls.button(id, button, SHORTCUT.into_iter().all(|b| pad.is_pressed(b)))
-            }
+            EventType::ButtonPressed(button, _) => Controls::button(button),
             EventType::AxisChanged(Axis::LeftStickX | Axis::LeftStickY, ..) => {
                 controls.stick(id, pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY))
             }
             _ => None,
         };
-        if let Some(action) = action
-            && sender.send_blocking((id, action)).is_err()
-        {
-            return Ok(());
+        if let Some(action) = action {
+            let reader = (action == Action::Shortcut).then(|| grab::reader(pad.devpath()));
+            if sender
+                .send_blocking(Input {
+                    pad: id,
+                    action,
+                    reader,
+                })
+                .is_err()
+            {
+                return Ok(());
+            }
         }
     }
 }
@@ -108,6 +139,19 @@ pub fn listen(sender: Sender<Input>) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_waits_for_all_releases_on_the_same_pad() {
+        let mut controls = Controls::default();
+        assert_eq!(controls.shortcut(1, 3), None);
+        assert_eq!(controls.shortcut(1, 0), None);
+        assert_eq!(controls.shortcut(1, 4), None);
+        assert_eq!(controls.shortcut(2, 0), None);
+        assert_eq!(controls.shortcut(1, 1), None);
+        assert_eq!(controls.shortcut(1, 4), None);
+        assert_eq!(controls.shortcut(1, 0), Some(Action::Shortcut));
+        assert_eq!(controls.shortcut(1, 0), None);
+    }
 
     #[test]
     fn stick_moves_once_per_deflection_and_per_controller() {
